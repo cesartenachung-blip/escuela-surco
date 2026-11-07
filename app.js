@@ -56,13 +56,13 @@ function fmtDate(iso){
   return d.toLocaleDateString("es-PE",{day:"2-digit",month:"2-digit",year:"numeric"}) + " " +
          d.toLocaleTimeString("es-PE",{hour:"2-digit",minute:"2-digit"});
 }
-function toast(msg, kind){
+function toast(msg, kind, ms){
   var el = document.getElementById("toast");
   if(!el) return;
   el.textContent = msg;
   el.className = "toast show" + (kind ? " " + kind : "");
   clearTimeout(toast._t);
-  toast._t = setTimeout(function(){ el.className = "toast"; }, 2600);
+  toast._t = setTimeout(function(){ el.className = "toast"; }, ms || 2600);
 }
 function $(sel, ctx){ return (ctx||document).querySelector(sel); }
 
@@ -90,6 +90,10 @@ function soloMonitoresDeCurso(c){ return (c && c.monitoresDni) ? c.monitoresDni 
 function monitoresDeCurso(c){ return maestrosDeCurso(c).concat(soloMonitoresDeCurso(c)); }
 function esMonitorDe(c, dni){ return monitoresDeCurso(c).indexOf(dni) > -1; }
 // "Apellidos, Nombres" y orden alfabético (español, sin distinguir tildes/mayúsculas)
+// Limpia datos pegados desde Excel/CSV: quita comillas y espacios sobrantes
+function limpiarTexto(v){ return String(v||"").replace(/["'“”‘’`]/g,"").replace(/\s+/g," ").trim(); }
+function limpiarDni(v){ return limpiarTexto(v).replace(/[^0-9A-Za-z]/g,""); }
+function limpiarCelular(v){ return String(v||"").replace(/\D/g,""); }
 function nombreLista(u){ return u.apellido + ", " + u.nombre; }
 function compararPersonas(a, b){
   var o = {sensitivity:"base"};
@@ -111,6 +115,7 @@ function asistenciaToRow(a){
 }
 
 async function fetchAll(){
+  var seqAsis = ++asisSeq;
   var res = await Promise.all([
     supabase.from("usuarios").select("*"),
     supabase.from("trimestres").select("*").order("created_at", {ascending:true}),
@@ -127,7 +132,43 @@ async function fetchAll(){
   db.trimestres = res[1].data || [];
   db.cursos = (res[2].data || []).map(rowToCurso).sort(function(a,b){ return a.nombre.localeCompare(b.nombre, "es", {sensitivity:"base", numeric:true}); });
   db.inscripciones = (res[3].data || []).map(rowToInscripcion);
-  db.asistencia = (res[4].data || []).map(rowToAsistencia);
+  aplicarAsistenciaRemota(res[4].data, seqAsis);
+  return true;
+}
+
+// ---------------------------------------------------------------------
+// Asistencia: cambios locales protegidos mientras se guardan.
+// Evita que una actualización en tiempo real (de otro usuario) pise lo que
+// el monitor acaba de marcar y todavía no terminó de guardarse.
+// ---------------------------------------------------------------------
+var asisSeq = 0;
+var pendAsis = {};   // clave -> {n:escrituras en curso, hasta:ts, vals:{campos locales}, borrado:bool}
+function claveAsis(d, c, s){ return d + "|" + c + "|" + s; }
+function aplicarAsistenciaRemota(filas, seq){
+  if(seq !== asisSeq) return;   // llegó una consulta más nueva: se ignora esta
+  var rows = (filas || []).map(rowToAsistencia);
+  var ahora = Date.now();
+  var locales = {};
+  db.asistencia.forEach(function(a){ locales[claveAsis(a.dni, a.cursoId, a.semana)] = a; });
+  Object.keys(pendAsis).forEach(function(k){
+    var p = pendAsis[k];
+    if(p.n <= 0 && p.hasta <= ahora){ delete pendAsis[k]; return; }
+    var idx = -1;
+    for(var i=0; i<rows.length; i++){ if(claveAsis(rows[i].dni, rows[i].cursoId, rows[i].semana) === k){ idx = i; break; } }
+    if(p.borrado){ if(idx > -1) rows.splice(idx, 1); return; }
+    var loc = locales[k];
+    var base = idx > -1 ? rows[idx] : (loc ? Object.assign({}, loc) : null);
+    if(!base) return;
+    Object.assign(base, p.vals);   // solo los campos que se cambiaron localmente
+    if(idx > -1) rows[idx] = base; else rows.push(base);
+  });
+  db.asistencia = rows;
+}
+async function fetchAsistencia(){
+  var seq = ++asisSeq;
+  var r = await supabase.from("asistencia").select("*");
+  if(r.error){ console.error(r.error); return false; }
+  aplicarAsistenciaRemota(r.data, seq);
   return true;
 }
 
@@ -174,19 +215,61 @@ function getAsistencia(dni, cursoId, semana){
   return db.asistencia.find(function(a){ return a.dni===dni && a.cursoId===cursoId && a.semana===semana; });
 }
 // Actualiza en memoria de inmediato (UI ágil) y sincroniza con Supabase en segundo plano.
+// Se envían SOLO los campos que cambiaron (no la fila completa): así, si otro maestro/monitor
+// marca otra columna del mismo alumno al mismo tiempo, no se pisan entre sí.
+var CAMPOS_ASIS = ["asistio","devocional","versiculo","intercesion","fecha"];
+async function guardarAsistencia(row){
+  for(var intento=0; intento<2; intento++){
+    try{
+      var r = await supabase.from("asistencia").upsert(row, {onConflict:"dni,curso_id,semana"});
+      if(!r.error) return true;
+      console.error(r.error);
+    }catch(e){ console.error(e); }
+    await new Promise(function(res){ setTimeout(res, 700); });
+  }
+  return false;
+}
+function pendienteAsis(key){
+  return pendAsis[key] || (pendAsis[key] = {n:0, hasta:0, vals:{}, borrado:false});
+}
+function revertirAsistencia(key){
+  var p = pendAsis[key];
+  if(p){ p.vals = {}; p.borrado = false; p.hasta = 0; }
+  fetchAsistencia().then(function(ok){ if(ok) refrescarPorAsistencia(); });
+}
 function upsertAsistenciaOptimista(dni, cursoId, semana, patch){
   var rec = getAsistencia(dni, cursoId, semana);
   if(!rec){
-    rec = {id:uid("asis"), dni:dni, cursoId:cursoId, semana:semana, asistio:false, devocional:false, intercesion:false, fecha:null};
+    rec = {id:uid("asis"), dni:dni, cursoId:cursoId, semana:semana, asistio:false, devocional:false, versiculo:false, intercesion:false, fecha:null};
     db.asistencia.push(rec);
   }
   Object.assign(rec, patch);
-  sbUpsert("asistencia", asistenciaToRow(rec), "dni,curso_id,semana").catch(function(){});
+  var key = claveAsis(dni, cursoId, semana);
+  var p = pendienteAsis(key);
+  p.n++; p.borrado = false; Object.assign(p.vals, patch);
+  var row = {dni:dni, curso_id:cursoId, semana:semana};
+  CAMPOS_ASIS.forEach(function(f){
+    if(f in patch) row[f] = (f === "fecha") ? (patch[f] || null) : !!patch[f];
+  });
+  guardarAsistencia(row).then(function(ok){
+    p.n--; p.hasta = Date.now() + 3000;
+    if(!ok){
+      toast("No se pudo guardar el cambio. Revise su conexión y vuelva a marcarlo.", "err", 6000);
+      revertirAsistencia(key);
+    }
+  });
   return rec;
 }
 function resetAsistenciaOptimista(dni, cursoId, semana){
   db.asistencia = db.asistencia.filter(function(a){ return !(a.dni===dni && a.cursoId===cursoId && a.semana===semana); });
-  sbDelete("asistencia", {dni:dni, curso_id:cursoId, semana:semana}).catch(function(){});
+  var key = claveAsis(dni, cursoId, semana);
+  var p = pendienteAsis(key);
+  p.n++; p.vals = {}; p.borrado = true;
+  sbDelete("asistencia", {dni:dni, curso_id:cursoId, semana:semana}).then(function(){
+    p.n--; p.hasta = Date.now() + 3000;
+  }).catch(function(){
+    p.n--; revertirAsistencia(key);
+  });
 }
 
 // ---------------------------------------------------------------------
@@ -665,12 +748,12 @@ function renderSemanaHtml(cursoId, alumnos, todosInscritos, semana, curso, q){
     var dis = curso.bloqueado ? "disabled" : "";
     return '<tr>' +
       '<td><strong>'+escapeHtml(nombreLista(a))+'</strong><br><span style="color:var(--ink-soft);font-size:.78rem">DNI '+escapeHtml(a.dni)+' - Celular: '+escapeHtml(a.celular||"—")+'</span></td>' +
-      '<td class="chk-cell"><input type="checkbox" class="chk" data-action="toggle" data-dni="'+a.dni+'" data-campo="asistio" '+(r.asistio?"checked":"")+' '+dis+'></td>' +
-      '<td class="chk-cell"><input type="checkbox" class="chk" data-action="toggle" data-dni="'+a.dni+'" data-campo="devocional" '+(r.devocional?"checked":"")+' '+dis+'></td>' +
-      '<td class="chk-cell"><input type="checkbox" class="chk" data-action="toggle" data-dni="'+a.dni+'" data-campo="versiculo" '+(r.versiculo?"checked":"")+' '+dis+'></td>' +
-      '<td class="chk-cell"><input type="checkbox" class="chk" data-action="toggle" data-dni="'+a.dni+'" data-campo="intercesion" '+(r.intercesion?"checked":"")+' '+dis+'></td>' +
+      '<td class="chk-cell"><input type="checkbox" class="chk" data-action="toggle" data-dni="'+escapeHtml(a.dni)+'" data-campo="asistio" '+(r.asistio?"checked":"")+' '+dis+'></td>' +
+      '<td class="chk-cell"><input type="checkbox" class="chk" data-action="toggle" data-dni="'+escapeHtml(a.dni)+'" data-campo="devocional" '+(r.devocional?"checked":"")+' '+dis+'></td>' +
+      '<td class="chk-cell"><input type="checkbox" class="chk" data-action="toggle" data-dni="'+escapeHtml(a.dni)+'" data-campo="versiculo" '+(r.versiculo?"checked":"")+' '+dis+'></td>' +
+      '<td class="chk-cell"><input type="checkbox" class="chk" data-action="toggle" data-dni="'+escapeHtml(a.dni)+'" data-campo="intercesion" '+(r.intercesion?"checked":"")+' '+dis+'></td>' +
       '<td style="font-size:.78rem;color:var(--ink-soft)">'+(r.fecha?fmtDate(r.fecha):'&mdash;')+'</td>' +
-      '<td><button class="btn small danger" data-action="reset-semana" data-dni="'+a.dni+'" '+dis+'>Restablecer</button></td>' +
+      '<td><button class="btn small danger" data-action="reset-semana" data-dni="'+escapeHtml(a.dni)+'" '+dis+'>Restablecer</button></td>' +
     '</tr>';
   }).join("");
 
@@ -721,8 +804,8 @@ function renderPromedioFinalHtml(cursoId, todosInscritos, curso){
       celda(d.notas.notaVers, d.notas.totalVers) +
       celda(d.notas.notaInter, d.notas.totalInter) +
       '<td><strong>'+d.notas.notaEscuela.toFixed(2)+'</strong></td>' +
-      '<td><input type="number" class="nota-input" min="0" max="20" step="0.5" value="'+d.notas.trabajo+'" data-action="set-nota" data-campo="trabajoFinal" data-dni="'+d.alumno.dni+'" '+dis+'></td>' +
-      '<td><input type="number" class="nota-input" min="0" max="20" step="0.5" value="'+d.notas.examen+'" data-action="set-nota" data-campo="examenFinal" data-dni="'+d.alumno.dni+'" '+dis+'></td>' +
+      '<td><input type="number" class="nota-input" min="0" max="20" step="0.5" value="'+d.notas.trabajo+'" data-action="set-nota" data-campo="trabajoFinal" data-dni="'+escapeHtml(d.alumno.dni)+'" '+dis+'></td>' +
+      '<td><input type="number" class="nota-input" min="0" max="20" step="0.5" value="'+d.notas.examen+'" data-action="set-nota" data-campo="examenFinal" data-dni="'+escapeHtml(d.alumno.dni)+'" '+dis+'></td>' +
       '<td><strong>'+d.notas.promedio.toFixed(2)+'</strong></td>' +
       '<td>'+estado+'</td>' +
     '</tr>';
@@ -1045,8 +1128,8 @@ function renderAdminPersonasContent(rol){
       '<td>'+escapeHtml(u.celular)+'</td>' +
       '<td style="font-size:.82rem">'+cursosTxt+'</td>' +
       '<td class="btn-row">' +
-        '<button class="btn small secondary" data-action="edit-persona" data-dni="'+u.dni+'" data-rol="'+rol+'">Editar</button>' +
-        '<button class="btn small danger" data-action="del-persona" data-dni="'+u.dni+'">Eliminar</button>' +
+        '<button class="btn small secondary" data-action="edit-persona" data-dni="'+escapeHtml(u.dni)+'" data-rol="'+rol+'">Editar</button>' +
+        '<button class="btn small danger" data-action="del-persona" data-dni="'+escapeHtml(u.dni)+'">Eliminar</button>' +
       '</td>' +
     '</tr>';
   }).join("");
@@ -1172,8 +1255,8 @@ function renderAdminIntercesionTable(){
     return '<tr>' +
       '<td><strong>'+escapeHtml(nombreLista(f.alumno))+'</strong><br><span style="color:var(--ink-soft);font-size:.78rem">DNI '+escapeHtml(f.alumno.dni)+'</span></td>' +
       (mostrarColumnaCurso ? '<td style="font-size:.82rem">'+escapeHtml(f.curso.nombre)+'</td>' : '') +
-      '<td class="chk-cell"><input type="checkbox" class="chk" data-action="toggle-interc" data-dni="'+f.alumno.dni+'" data-curso="'+f.curso.id+'" '+(r.intercesion?"checked":"")+'></td>' +
-      '<td><button class="btn small danger" data-action="reset-semana-interc" data-dni="'+f.alumno.dni+'" data-curso="'+f.curso.id+'">Restablecer</button></td>' +
+      '<td class="chk-cell"><input type="checkbox" class="chk" data-action="toggle-interc" data-dni="'+escapeHtml(f.alumno.dni)+'" data-curso="'+f.curso.id+'" '+(r.intercesion?"checked":"")+'></td>' +
+      '<td><button class="btn small danger" data-action="reset-semana-interc" data-dni="'+escapeHtml(f.alumno.dni)+'" data-curso="'+f.curso.id+'">Restablecer</button></td>' +
     '</tr>';
   }).join("");
 
@@ -1396,7 +1479,7 @@ function renderAdminMasivo(host){
     return '<option value="'+t.id+'">'+escapeHtml(t.nombre)+'</option>';
   }).join("");
   var opcionesMonitores = '<option value="">Sin asignar</option>' + db.usuarios.filter(function(u){return u.rol!=="admin";}).sort(compararPersonas).map(function(m){
-    return '<option value="'+m.dni+'">'+escapeHtml(nombreLista(m))+'</option>';
+    return '<option value="'+escapeHtml(m.dni)+'">'+escapeHtml(nombreLista(m))+'</option>';
   }).join("");
 
   var filtroInscTrimestre = adminViewState.masivoInscTrimestre;
@@ -1462,7 +1545,7 @@ function htmlSelectoresEquipo(trimestreId, cursoIdActual, seleccionados){
     var propio = seleccionados[i] || "";
     var otros = seleccionados.filter(function(d, j){ return j !== i && d; });
     var ops = '<option value="">Sin asignar</option>' + disponibles.filter(function(u){ return otros.indexOf(u.dni) === -1; }).map(function(m){
-      return '<option value="'+m.dni+'" '+(m.dni===propio?"selected":"")+'>'+escapeHtml(nombreLista(m))+'</option>';
+      return '<option value="'+escapeHtml(m.dni)+'" '+(m.dni===propio?"selected":"")+'>'+escapeHtml(nombreLista(m))+'</option>';
     }).join("");
     html += '<div class="field" style="margin-bottom:10px"><label>'+ETIQUETAS_EQUIPO[i]+'</label><select class="f-curso-equipo-sel">'+ops+'</select></div>';
   }
@@ -1553,7 +1636,7 @@ function openPersonaModal(dni, rol){
     '<div class="field" style="margin-bottom:14px"><label>DNI (usuario de ingreso)</label><input type="text" id="f-p-dni" value="'+escapeHtml(persona?persona.dni:"")+'" '+(persona?"disabled":"")+'></div>' +
     '<div class="field"><label>Celular (clave de ingreso)</label><input type="text" id="f-p-celular" value="'+escapeHtml(persona?persona.celular:"")+'"></div>' + extra,
     '<button class="btn secondary" data-action="close-modal">Cancelar</button>' +
-    '<button class="btn" data-action="save-persona" data-dni="'+(persona?persona.dni:"")+'" data-rol="'+rol+'">Guardar</button>'
+    '<button class="btn" data-action="save-persona" data-dni="'+escapeHtml(persona?persona.dni:"")+'" data-rol="'+rol+'">Guardar</button>'
   );
   openModal(html);
   if(esAlu){
@@ -1576,7 +1659,7 @@ function openInscribirModal(dni){
     return '<option value="'+c.id+'">'+escapeHtml(c.nombre+" — "+(t?t.nombre:""))+'</option>';
   }).join("");
   var inscritoEnRows = cursosDeAlumno(dni).map(function(c){
-    return '<li>'+escapeHtml(c.nombre)+' <button class="btn small danger" data-action="retirar-curso" data-dni="'+dni+'" data-curso="'+c.id+'">Retirar</button></li>';
+    return '<li>'+escapeHtml(c.nombre)+' <button class="btn small danger" data-action="retirar-curso" data-dni="'+escapeHtml(dni)+'" data-curso="'+c.id+'">Retirar</button></li>';
   }).join("");
   var html = modalShell(
     "Inscripciones de " + user.nombre + " " + user.apellido,
@@ -1586,7 +1669,7 @@ function openInscribirModal(dni){
       '<div class="field"><label>Inscribir en nuevo curso</label><select id="f-inscribir-curso">'+opciones+'</select></div>'
       : '<p class="hint-text">No hay cursos disponibles para inscribir.</p>'),
     '<button class="btn secondary" data-action="close-modal">Cerrar</button>' +
-    (disponibles.length ? '<button class="btn" data-action="confirmar-inscribir" data-dni="'+dni+'">Inscribir</button>' : "")
+    (disponibles.length ? '<button class="btn" data-action="confirmar-inscribir" data-dni="'+escapeHtml(dni)+'">Inscribir</button>' : "")
   );
   openModal(html);
 }
@@ -1775,10 +1858,10 @@ document.addEventListener("click", async function(e){
         break;
       }
       case "save-persona": {
-        var nombres = document.getElementById("f-p-nombre").value.trim();
-        var apellidos = document.getElementById("f-p-apellido").value.trim();
-        var pdniField = document.getElementById("f-p-dni").value.trim();
-        var celular = document.getElementById("f-p-celular").value.trim();
+        var nombres = limpiarTexto(document.getElementById("f-p-nombre").value);
+        var apellidos = limpiarTexto(document.getElementById("f-p-apellido").value);
+        var pdniField = limpiarDni(document.getElementById("f-p-dni").value);
+        var celular = limpiarCelular(document.getElementById("f-p-celular").value);
         var rol = el.getAttribute("data-rol");
         var existingDni = el.getAttribute("data-dni");
         if(!nombres || !apellidos || !pdniField || !celular){ toast("Complete todos los campos.", "err"); break; }
@@ -1872,7 +1955,8 @@ document.addEventListener("click", async function(e){
         lineasA.forEach(function(linea){
           var partes = linea.split(",").map(function(s){return s.trim();});
           if(partes.length < 4) return;
-          var dni=partes[0], ape=partes[1], nom=partes[2], cel=partes[3];
+          var dni=limpiarDni(partes[0]), ape=limpiarTexto(partes[1]), nom=limpiarTexto(partes[2]), cel=limpiarCelular(partes[3]);
+          if(!dni || !ape || !nom) return;
           var existente = findUsuario(dni);
           if(existente) existentesPatch.push({dni:dni, nombre:nom, apellido:ape, celular:cel});
           else nuevos.push({dni:dni, celular:cel, nombre:nom, apellido:ape, rol:"estudiante", activo:true});
@@ -1948,13 +2032,46 @@ function setupLogin(){
 // ---------------------------------------------------------------------
 // Tiempo real: cualquier cambio en Supabase refresca a todos los dispositivos
 // ---------------------------------------------------------------------
-var refreshTimer = null;
+var refreshTimer = null, refreshAsisTimer = null, ultimaInteraccion = 0;
+// No refrescar la pantalla justo mientras la persona está tocando algo (evita taps perdidos).
+document.addEventListener("pointerdown", function(){ ultimaInteraccion = Date.now(); }, true);
+function cuandoLibre(fn){
+  var espera = 600 - (Date.now() - ultimaInteraccion);
+  if(espera > 0) setTimeout(function(){ cuandoLibre(fn); }, espera); else fn();
+}
 function scheduleRefresh(){
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(async function(){
-    var ok = await fetchAll();
-    if(ok) route();
-  }, 350);
+  refreshTimer = setTimeout(function(){
+    cuandoLibre(async function(){
+      var ok = await fetchAll();
+      if(ok) route();
+    });
+  }, 500);
+}
+// Cambios de asistencia (los más frecuentes): se vuelve a leer solo esa tabla y se actualiza solo el contenido.
+function scheduleRefreshAsistencia(){
+  clearTimeout(refreshAsisTimer);
+  refreshAsisTimer = setTimeout(function(){
+    cuandoLibre(async function(){
+      var ok = await fetchAsistencia();
+      if(ok) refrescarPorAsistencia();
+    });
+  }, 500);
+}
+function refrescarPorAsistencia(){
+  var user = currentUser();
+  if(!user) return;
+  var vista = session.vista || user.rol;
+  if(vista === "monitor"){
+    if(document.getElementById("monitor-content")) renderMonitorTable();
+  } else if(vista === "estudiante"){
+    if(document.getElementById("alumno-content")) renderAlumnoContent(user);
+  } else if(vista === "admin"){
+    var foco = document.activeElement;
+    var usandoControl = foco && /^(SELECT|INPUT|TEXTAREA)$/.test(foco.tagName) && document.getElementById("admin-content") && document.getElementById("admin-content").contains(foco);
+    if(adminViewState.tab === "dashboard" && !usandoControl) renderAdminTab();
+    else if(adminViewState.tab === "intercesion" && document.getElementById("ic-content")) renderAdminIntercesionTable();
+  }
 }
 function subscribeRealtime(){
   supabase.channel("edl-realtime")
@@ -1962,7 +2079,7 @@ function subscribeRealtime(){
     .on("postgres_changes", {event:"*", schema:"public", table:"trimestres"}, scheduleRefresh)
     .on("postgres_changes", {event:"*", schema:"public", table:"cursos"}, scheduleRefresh)
     .on("postgres_changes", {event:"*", schema:"public", table:"inscripciones"}, scheduleRefresh)
-    .on("postgres_changes", {event:"*", schema:"public", table:"asistencia"}, scheduleRefresh)
+    .on("postgres_changes", {event:"*", schema:"public", table:"asistencia"}, scheduleRefreshAsistencia)
     .subscribe();
 }
 
