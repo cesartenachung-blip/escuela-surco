@@ -114,14 +114,47 @@ function asistenciaToRow(a){
   return {dni:a.dni, curso_id:a.cursoId, semana:a.semana, asistio:!!a.asistio, devocional:!!a.devocional, versiculo:!!a.versiculo, intercesion:!!a.intercesion, fecha:a.fecha||null};
 }
 
+// Supabase devuelve como máximo 1000 filas por consulta. Para no perder registros (p. ej. la
+// tabla de asistencia ya supera ese número), se leen TODAS las páginas con un orden estable.
+var FILAS_POR_PAGINA = 1000;
+async function selectTodo(tabla, orden){
+  var consulta = function(desde, conteo){
+    var q = conteo ? supabase.from(tabla).select("*", {count:"exact"}) : supabase.from(tabla).select("*");
+    return q.order(orden, {ascending:true}).range(desde, desde + FILAS_POR_PAGINA - 1);
+  };
+  var primera = await consulta(0, true);
+  if(primera.error) return primera;
+  var filas = primera.data || [];
+  if(filas.length < FILAS_POR_PAGINA) return {data:filas, error:null};
+  var total = primera.count;
+  if(total == null){
+    // sin conteo: se sigue leyendo página por página hasta que venga una incompleta
+    for(var desde = FILAS_POR_PAGINA; ; desde += FILAS_POR_PAGINA){
+      var r = await consulta(desde, false);
+      if(r.error) return r;
+      filas = filas.concat(r.data || []);
+      if(!r.data || r.data.length < FILAS_POR_PAGINA) break;
+    }
+    return {data:filas, error:null};
+  }
+  var inicios = [];
+  for(var d = FILAS_POR_PAGINA; d < total; d += FILAS_POR_PAGINA) inicios.push(d);
+  var resto = await Promise.all(inicios.map(function(i){ return consulta(i, false); }));
+  for(var k=0; k<resto.length; k++){
+    if(resto[k].error) return resto[k];
+    filas = filas.concat(resto[k].data || []);
+  }
+  return {data:filas, error:null};
+}
+
 async function fetchAll(){
   var seqAsis = ++asisSeq;
   var res = await Promise.all([
-    supabase.from("usuarios").select("*"),
-    supabase.from("trimestres").select("*").order("created_at", {ascending:true}),
-    supabase.from("cursos").select("*"),
-    supabase.from("inscripciones").select("*"),
-    supabase.from("asistencia").select("*")
+    selectTodo("usuarios", "dni"),
+    selectTodo("trimestres", "created_at"),
+    selectTodo("cursos", "id"),
+    selectTodo("inscripciones", "id"),
+    selectTodo("asistencia", "id")
   ]);
   var errores = res.filter(function(r){ return r.error; });
   if(errores.length){
@@ -146,7 +179,12 @@ var pendAsis = {};   // clave -> {n:escrituras en curso, hasta:ts, vals:{campos 
 function claveAsis(d, c, s){ return d + "|" + c + "|" + s; }
 function aplicarAsistenciaRemota(filas, seq){
   if(seq !== asisSeq) return;   // llegó una consulta más nueva: se ignora esta
-  var rows = (filas || []).map(rowToAsistencia);
+  var vistos = {};
+  var rows = (filas || []).map(rowToAsistencia).filter(function(r){
+    var k = claveAsis(r.dni, r.cursoId, r.semana);
+    if(vistos[k]) return false;
+    vistos[k] = true; return true;
+  });
   var ahora = Date.now();
   var locales = {};
   db.asistencia.forEach(function(a){ locales[claveAsis(a.dni, a.cursoId, a.semana)] = a; });
@@ -166,7 +204,7 @@ function aplicarAsistenciaRemota(filas, seq){
 }
 async function fetchAsistencia(){
   var seq = ++asisSeq;
-  var r = await supabase.from("asistencia").select("*");
+  var r = await selectTodo("asistencia", "id");
   if(r.error){ console.error(r.error); return false; }
   aplicarAsistenciaRemota(r.data, seq);
   return true;
