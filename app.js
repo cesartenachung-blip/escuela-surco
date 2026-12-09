@@ -849,7 +849,13 @@ function renderPromedioFinalHtml(cursoId, todosInscritos, curso){
     '</tr>';
   }).join("");
 
-  return top3Html +
+  var botonesIE = '<div class="btn-row" style="margin-bottom:14px">' +
+      '<button class="btn secondary" data-action="importar-notas"'+(curso.bloqueado?' disabled':'')+'>\u2B06 Importar</button>' +
+      '<button class="btn secondary" data-action="exportar-asistencia">\u2B07 Exportar</button>' +
+      '<input type="file" id="file-importar-notas" accept=".xlsx,.xls,.csv" style="display:none">' +
+    '</div>';
+
+  return top3Html + botonesIE +
     '<p class="hint-text" style="margin-top:0">Asistencia, Devocional, Versículo e Intercesión: cada semana vale '+PUNTOS_POR_SEMANA+' (entre paréntesis, semanas cumplidas). <b>Nota Escuela</b> = promedio de Asistencia, Trabajo Final y Examen Final. <b>Promedio Final</b> = promedio de Asistencia, Devocional, Versículo, Intercesión, Trabajo Final y Examen Final. Para aprobar: asistir a mínimo '+MIN_CLASES_APROBAR+' clases, tener mínimo '+NOTA_MINIMA_TRABAJO_EXAMEN+' en Trabajo Final y Examen Final, y Nota Escuela de '+NOTA_MINIMA_APROBATORIA+' o más. El Top 3 se calcula con el Promedio Final.</p>' +
     (datos.length ?
       '<div class="table-wrap"><table><thead><tr><th>Alumno</th><th>Asistencia</th><th>Devocional</th><th>Versículo</th><th>Intercesión</th><th>Nota Escuela</th><th>Trabajo Final</th><th>Examen Final</th><th>Promedio Final</th><th>Estado</th></tr></thead><tbody>'+rows+'</tbody></table></div>'
@@ -1755,6 +1761,10 @@ document.addEventListener("click", async function(e){
 
   try{
     switch(action){
+      case "importar-notas": {
+        var fi = document.getElementById("file-importar-notas"); if(fi) fi.click(); break;
+      }
+      case "exportar-asistencia": exportarAsistencia(); break;
       case "close-modal": closeModal(); break;
       case "logout": logout(); break;
       case "choose-vista": {
@@ -2043,6 +2053,124 @@ document.addEventListener("change", async function(e){
     // sbUpdate ya muestra un toast de error
   }
   renderMonitorTable();
+});
+
+
+// ---------------------------------------------------------------------
+// Importar / Exportar (Promedio Final)
+// ---------------------------------------------------------------------
+function normHeader(x){
+  return String(x==null?"":x).normalize("NFD").replace(/[̀-ͯ]/g,"").toLowerCase().replace(/\s+/g," ").trim();
+}
+function notaDeCelda(v){
+  if(v==null) return 0;
+  var t = String(v).trim().replace(",",".");
+  if(t==="" || t==="-" || t==="–" || t==="—") return 0;
+  var n = parseFloat(t);
+  if(isNaN(n)) return 0;
+  return Math.max(0, Math.min(20, n));
+}
+function tokensNombre(x){
+  return normHeader(x).replace(/[,.]/g," ").split(" ").filter(Boolean).sort().join(" ");
+}
+
+function exportarAsistencia(){
+  var cursoId = monitorViewState.cursoId;
+  var curso = findCurso(cursoId);
+  if(!curso){ toast("Selecciona un curso.","err"); return; }
+  if(typeof XLSX === "undefined"){ toast("No se cargó la librería de Excel. Recarga la página.","err"); return; }
+  var alumnos = inscritosDeCurso(cursoId).sort(compararPersonas);
+  var filas = alumnos.map(function(a){
+    return { "Alumno": nombreLista(a), "Asistencia": calcularTotalesSemanas(a.dni, cursoId).totalAsis };
+  });
+  var ws = XLSX.utils.json_to_sheet(filas, {header:["Alumno","Asistencia"]});
+  ws["!cols"] = [{wch:38},{wch:12}];
+  var wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "Asistencia");
+  var nombre = ("Asistencia - " + curso.nombre).replace(/[^\p{L}\p{N} ._-]/gu," ").replace(/\s+/g," ").trim();
+  XLSX.writeFile(wb, nombre + ".xlsx");
+  toast("Excel exportado.");
+}
+
+async function importarNotas(file){
+  var cursoId = monitorViewState.cursoId;
+  var curso = findCurso(cursoId);
+  if(!curso) return;
+  if(curso.bloqueado){ toast("Este curso está bloqueado por el administrador.","err"); return; }
+  if(typeof XLSX === "undefined"){ toast("No se cargó la librería de Excel. Recarga la página.","err"); return; }
+  var filas;
+  try{
+    var wb;
+    if(/\.csv$/i.test(file.name)){
+      var txt = await file.text();   // UTF-8 (tildes y ñ)
+      wb = XLSX.read(txt.replace(/^\uFEFF/,""), {type:"string"});
+    }else{
+      wb = XLSX.read(await file.arrayBuffer(), {type:"array"});
+    }
+    filas = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], {header:1, raw:false, defval:""});
+  }catch(err){
+    console.error(err); toast("No se pudo leer el archivo.","err"); return;
+  }
+  // Fila de encabezados: la primera que contenga las columnas de notas
+  var COL_T = normHeader("Tarea:Tarea Final (Real)"), COL_E = normHeader("Cuestionario:Examen final (Real)");
+  var hi = -1, iT=-1, iE=-1;
+  for(var r=0; r<Math.min(filas.length,15) && hi<0; r++){
+    var h = filas[r].map(normHeader);
+    var t = h.indexOf(COL_T), e = h.indexOf(COL_E);
+    if(t>-1 || e>-1){ hi=r; iT=t; iE=e; }
+  }
+  if(hi<0){ toast("No se encontraron las columnas 'Tarea:Tarea Final (Real)' ni 'Cuestionario:Examen final (Real)'.","err",6000); return; }
+  var h = filas[hi].map(normHeader);
+  function col(names){ for(var k=0;k<names.length;k++){ var i=h.indexOf(names[k]); if(i>-1) return i; } return -1; }
+  var iDni = col(["dni","documento","numero de documento","numero de id","n de id","nº de id","id","numero de identificacion","username","nombre de usuario"]);
+  var iNom = col(["nombre","nombres"]);
+  var iApe = col(["apellido(s)","apellido","apellidos"]);
+  var iAlu = col(["alumno","estudiante","nombre completo"]);
+
+  var inscritos = inscritosDeCurso(cursoId);
+  var porDni = {}, porNombre = {};
+  inscritos.forEach(function(a){
+    porDni[limpiarDni(a.dni)] = a;
+    porNombre[tokensNombre(a.nombre+" "+a.apellido)] = a;
+  });
+
+  var cambios = [], noEncontrados = 0;
+  for(var i=hi+1;i<filas.length;i++){
+    var f = filas[i];
+    if(!f || f.every(function(x){ return String(x).trim()===""; })) continue;
+    var alumno = null;
+    if(iDni>-1){ var d = limpiarDni(f[iDni]); if(d && porDni[d]) alumno = porDni[d]; }
+    if(!alumno && iNom>-1 && iApe>-1) alumno = porNombre[tokensNombre(f[iNom]+" "+f[iApe])];
+    if(!alumno && iAlu>-1) alumno = porNombre[tokensNombre(f[iAlu])];
+    if(!alumno){ noEncontrados++; continue; }
+    cambios.push({alumno:alumno, trabajo: iT>-1 ? notaDeCelda(f[iT]) : null, examen: iE>-1 ? notaDeCelda(f[iE]) : null});
+  }
+  if(!cambios.length){ toast("No se encontró ningún alumno del curso en el archivo (se busca por DNI o por nombre y apellido).","err",6000); return; }
+
+  var ok = 0, fallos = 0;
+  for(var j=0;j<cambios.length;j++){
+    var c = cambios[j], patch = {};
+    var insc = db.inscripciones.find(function(x){ return x.dni===c.alumno.dni && x.cursoId===cursoId; });
+    if(!insc) continue;
+    if(c.trabajo!==null) patch.trabajo_final = c.trabajo;
+    if(c.examen!==null) patch.examen_final = c.examen;
+    try{
+      await sbUpdate("inscripciones", {dni:c.alumno.dni, curso_id:cursoId}, patch);
+      if(c.trabajo!==null) insc.trabajoFinal = c.trabajo;
+      if(c.examen!==null) insc.examenFinal = c.examen;
+      ok++;
+    }catch(err){ fallos++; }
+  }
+  renderMonitorTable();
+  toast("Importación: "+ok+" alumnos actualizados" + (noEncontrados? ", "+noEncontrados+" filas sin coincidencia":"") + (fallos? ", "+fallos+" con error":"") + ".", fallos?"err":"ok", 6000);
+}
+
+document.addEventListener("change", function(e){
+  if(e.target && e.target.id === "file-importar-notas"){
+    var f = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if(f) importarNotas(f);
+  }
 });
 
 // ---------------------------------------------------------------------
