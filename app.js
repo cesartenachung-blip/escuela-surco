@@ -710,6 +710,13 @@ function calcularTotalesSemanas(dni, cursoId){
 // Cada componente (asistencia, devocional, versículo, intercesión) vale 2.222 por semana (máx. ~20).
 // NOTA ESCUELA = promedio(asistencia, trabajo final, examen final).
 // PROMEDIO FINAL = promedio(asistencia, devocional, versículo, intercesión, trabajo final, examen final).
+// Cursos sin Trabajo Final: Nota Escuela = promedio de Asistencia y Examen Final.
+function cursoSinTrabajo(cursoId){
+  var c = findCurso(cursoId);
+  if(!c) return false;
+  var n = normalize(c.nombre).replace(/\s+/g," ").trim();
+  return n === "discipulado 1" || n === "discipulado 1 next";
+}
 function calcularNotaFinal(dni, cursoId){
   var t = calcularTotalesSemanas(dni, cursoId);
   var notaAsis = redondear2(t.totalAsis*PUNTOS_POR_SEMANA);
@@ -719,13 +726,22 @@ function calcularNotaFinal(dni, cursoId){
   var insc = db.inscripciones.find(function(i){ return i.dni===dni && i.cursoId===cursoId; });
   var trabajo = insc ? Number(insc.trabajoFinal||0) : 0;
   var examen = insc ? Number(insc.examenFinal||0) : 0;
-  var notaEscuela = redondear2((notaAsis + trabajo + examen) / 3);
-  var promedio = redondear2((notaAsis + notaDevo + notaVers + notaInter + trabajo + examen) / 6);
-  // Valor 0 en Trabajo/Examen = sin calificar.
-  var sinCalificar = trabajo <= 0 || examen <= 0;
+  var sinTrab = cursoSinTrabajo(cursoId);
+  var notaEscuela, promedio, sinCalificar, cumpleMinimos, aprobado;
   var cumpleAsistencia = t.totalAsis >= MIN_CLASES_APROBAR;
-  var cumpleMinimos = trabajo >= NOTA_MINIMA_TRABAJO_EXAMEN && examen >= NOTA_MINIMA_TRABAJO_EXAMEN;
-  var aprobado = !sinCalificar && cumpleAsistencia && cumpleMinimos && notaEscuela >= NOTA_MINIMA_APROBATORIA;
+  if(sinTrab){
+    notaEscuela = redondear2((notaAsis + examen) / 2);
+    promedio = redondear2((notaAsis + notaDevo + notaVers + notaInter + trabajo + examen) / 6);
+    sinCalificar = examen <= 0;
+    aprobado = !sinCalificar && cumpleAsistencia && examen >= NOTA_MINIMA_TRABAJO_EXAMEN;
+  }else{
+    notaEscuela = redondear2((notaAsis + trabajo + examen) / 3);
+    promedio = redondear2((notaAsis + notaDevo + notaVers + notaInter + trabajo + examen) / 6);
+    // Valor 0 en Trabajo/Examen = sin calificar.
+    sinCalificar = trabajo <= 0 || examen <= 0;
+    cumpleMinimos = trabajo >= NOTA_MINIMA_TRABAJO_EXAMEN && examen >= NOTA_MINIMA_TRABAJO_EXAMEN;
+    aprobado = !sinCalificar && cumpleAsistencia && cumpleMinimos && notaEscuela >= NOTA_MINIMA_APROBATORIA;
+  }
   return {
     totalAsis:t.totalAsis, totalDevo:t.totalDevo, totalVers:t.totalVers, totalInter:t.totalInter,
     notaAsis:notaAsis, notaDevo:notaDevo, notaVers:notaVers, notaInter:notaInter,
@@ -830,6 +846,7 @@ function renderPromedioFinalHtml(cursoId, todosInscritos, curso){
     '</div>' : '';
 
   var dis = curso.bloqueado ? "disabled" : "";
+  var sinTrab = cursoSinTrabajo(cursoId);
   var filtroEstado = monitorViewState.estadoFinal || "";
   function claveEstado(d){ return d.notas.sinCalificar ? "falta" : (d.notas.aprobado ? "aprobado" : "desaprobado"); }
   var datosVista = filtroEstado ? datos.filter(function(d){ return claveEstado(d) === filtroEstado; }) : datos;
@@ -865,7 +882,11 @@ function renderPromedioFinalHtml(cursoId, todosInscritos, curso){
     '</div>';
 
   return top3Html + botonesIE +
-    '<p class="hint-text" style="margin-top:0">Asistencia, Devocional, Versículo e Intercesión: cada semana vale '+PUNTOS_POR_SEMANA+' (entre paréntesis, semanas cumplidas). <b>Nota Escuela</b> = promedio de Asistencia, Trabajo Final y Examen Final. <b>Promedio Final</b> = promedio de Asistencia, Devocional, Versículo, Intercesión, Trabajo Final y Examen Final. Para aprobar: asistir a mínimo '+MIN_CLASES_APROBAR+' clases, tener mínimo '+NOTA_MINIMA_TRABAJO_EXAMEN+' en Trabajo Final y Examen Final, y Nota Escuela de '+NOTA_MINIMA_APROBATORIA+' o más. El Top 3 se calcula con el Promedio Final.</p>' +
+    '<p class="hint-text" style="margin-top:0">Asistencia, Devocional, Versículo e Intercesión: cada semana vale '+PUNTOS_POR_SEMANA+' (entre paréntesis, semanas cumplidas). '+
+    (sinTrab
+      ? '<b>Nota Escuela</b> = promedio de Asistencia y Examen Final. <b>Promedio Final</b> = promedio de Asistencia, Devocional, Versículo, Intercesión, Trabajo Final y Examen Final. Para aprobar: asistir a mínimo '+MIN_CLASES_APROBAR+' clases y tener mínimo '+NOTA_MINIMA_TRABAJO_EXAMEN+' en Examen Final. El Top 3 se calcula con el Promedio Final.'
+      : '<b>Nota Escuela</b> = promedio de Asistencia, Trabajo Final y Examen Final. <b>Promedio Final</b> = promedio de Asistencia, Devocional, Versículo, Intercesión, Trabajo Final y Examen Final. Para aprobar: asistir a mínimo '+MIN_CLASES_APROBAR+' clases, tener mínimo '+NOTA_MINIMA_TRABAJO_EXAMEN+' en Trabajo Final y Examen Final, y Nota Escuela de '+NOTA_MINIMA_APROBATORIA+' o más. El Top 3 se calcula con el Promedio Final.') +
+    '</p>' +
     (datosVista.length ?
       '<div class="table-wrap"><table><thead><tr><th>Alumno</th><th>Asistencia</th><th>Devocional</th><th>Versículo</th><th>Intercesión</th><th>Nota Escuela</th><th>Trabajo Final</th><th>Examen Final</th><th>Promedio Final</th><th>Estado</th></tr></thead><tbody>'+rows+'</tbody></table></div>'
       : '<div class="empty"><p>'+(datos.length ? 'Ningún alumno con este estado.' : 'No hay alumnos inscritos en este curso.')+'</p></div>');
@@ -951,7 +972,7 @@ function renderAlumnoContent(user){
 
   var notas = calcularNotaFinal(user.dni, cursoId);
   var estadoHtml = notas.sinCalificar
-    ? '<span class="badge-muted" style="font-size:.85rem;padding:6px 14px">Trabajo Final y/o Examen Final pendientes de calificar</span>'
+    ? '<span class="badge-muted" style="font-size:.85rem;padding:6px 14px">'+(cursoSinTrabajo(cursoId) ? 'Examen Final pendiente' : 'Trabajo Final y/o Examen Final pendientes')+' de calificar</span>'
     : (notas.aprobado
         ? '<span class="badge-ok" style="font-size:.9rem;padding:6px 16px">Aprobado</span>'
         : '<span class="badge-warn" style="font-size:.9rem;padding:6px 16px">Desaprobado</span>');
@@ -975,7 +996,7 @@ function renderAlumnoContent(user){
         '<div class="stat"><div class="num">'+notas.notaEscuela.toFixed(2)+'</div><div class="lbl">Nota Escuela</div></div>' +
       '</div>' +
       '<div style="text-align:center;margin-top:6px">'+estadoHtml+'</div>' +
-      '<p class="hint-text" style="text-align:center;margin-bottom:0">Para aprobar: asistir a mínimo '+MIN_CLASES_APROBAR+' clases y obtener mínimo '+NOTA_MINIMA_TRABAJO_EXAMEN+' en Trabajo Final y Examen Final.</p>' +
+      '<p class="hint-text" style="text-align:center;margin-bottom:0">Para aprobar: asistir a mínimo '+MIN_CLASES_APROBAR+' clases y obtener mínimo '+NOTA_MINIMA_TRABAJO_EXAMEN+(cursoSinTrabajo(cursoId) ? ' en Examen Final.' : ' en Trabajo Final y Examen Final.')+'</p>' +
     '</div>' +
     '<div class="card">' +
       '<h3>Avance semana a semana</h3>' +
