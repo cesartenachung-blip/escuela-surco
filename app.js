@@ -830,7 +830,10 @@ function renderPromedioFinalHtml(cursoId, todosInscritos, curso){
     '</div>' : '';
 
   var dis = curso.bloqueado ? "disabled" : "";
-  var rows = datos.map(function(d){
+  var filtroEstado = monitorViewState.estadoFinal || "";
+  function claveEstado(d){ return d.notas.sinCalificar ? "falta" : (d.notas.aprobado ? "aprobado" : "desaprobado"); }
+  var datosVista = filtroEstado ? datos.filter(function(d){ return claveEstado(d) === filtroEstado; }) : datos;
+  var rows = datosVista.map(function(d){
     var estado = d.notas.sinCalificar
       ? '<span class="badge-muted">Falta calificar</span>'
       : (d.notas.aprobado ? '<span class="badge-ok">Aprobado</span>' : '<span class="badge-warn">Desaprobado</span>');
@@ -849,17 +852,23 @@ function renderPromedioFinalHtml(cursoId, todosInscritos, curso){
     '</tr>';
   }).join("");
 
-  var botonesIE = '<div class="btn-row" style="margin-bottom:14px">' +
+  var botonesIE = '<div class="btn-row" style="margin-bottom:14px;align-items:center">' +
       '<button class="btn secondary" data-action="importar-notas"'+(curso.bloqueado?' disabled':'')+'>\u2B06 Importar</button>' +
       '<button class="btn secondary" data-action="exportar-asistencia">\u2B07 Exportar</button>' +
       '<input type="file" id="file-importar-notas" accept=".xlsx,.xls,.csv" style="display:none">' +
+      '<div style="display:flex;flex-direction:row;align-items:center;gap:8px;margin-left:6px"><label for="filtro-estado-final" style="margin:0;font-weight:700;font-size:.78rem;text-transform:uppercase;color:var(--lav-deep,#4a3a8a)">Estado</label>' +
+        '<select id="filtro-estado-final" style="width:auto;min-width:160px;padding:9px 12px;border:1.5px solid var(--line,#d9d2f0);border-radius:12px;background:#f4f1fd;font:inherit;color:inherit">' +
+          [["","Todos"],["aprobado","Aprobado"],["desaprobado","Desaprobado"],["falta","Falta calificar"]].map(function(o){
+            return '<option value="'+o[0]+'" '+(o[0]===filtroEstado?"selected":"")+'>'+o[1]+'</option>';
+          }).join("") +
+        '</select></div>' +
     '</div>';
 
   return top3Html + botonesIE +
     '<p class="hint-text" style="margin-top:0">Asistencia, Devocional, Versículo e Intercesión: cada semana vale '+PUNTOS_POR_SEMANA+' (entre paréntesis, semanas cumplidas). <b>Nota Escuela</b> = promedio de Asistencia, Trabajo Final y Examen Final. <b>Promedio Final</b> = promedio de Asistencia, Devocional, Versículo, Intercesión, Trabajo Final y Examen Final. Para aprobar: asistir a mínimo '+MIN_CLASES_APROBAR+' clases, tener mínimo '+NOTA_MINIMA_TRABAJO_EXAMEN+' en Trabajo Final y Examen Final, y Nota Escuela de '+NOTA_MINIMA_APROBATORIA+' o más. El Top 3 se calcula con el Promedio Final.</p>' +
-    (datos.length ?
+    (datosVista.length ?
       '<div class="table-wrap"><table><thead><tr><th>Alumno</th><th>Asistencia</th><th>Devocional</th><th>Versículo</th><th>Intercesión</th><th>Nota Escuela</th><th>Trabajo Final</th><th>Examen Final</th><th>Promedio Final</th><th>Estado</th></tr></thead><tbody>'+rows+'</tbody></table></div>'
-      : '<div class="empty"><p>No hay alumnos inscritos en este curso.</p></div>');
+      : '<div class="empty"><p>'+(datos.length ? 'Ningún alumno con este estado.' : 'No hay alumnos inscritos en este curso.')+'</p></div>');
 }
 
 // ---------------------------------------------------------------------
@@ -2166,6 +2175,11 @@ async function importarNotas(file){
 }
 
 document.addEventListener("change", function(e){
+  if(e.target && e.target.id === "filtro-estado-final"){
+    monitorViewState.estadoFinal = e.target.value;
+    renderMonitorTable();
+    return;
+  }
   if(e.target && e.target.id === "file-importar-notas"){
     var f = e.target.files && e.target.files[0];
     e.target.value = "";
