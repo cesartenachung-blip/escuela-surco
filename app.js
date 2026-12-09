@@ -9,7 +9,7 @@
 var SESSION_KEY = "edl_aguaviva_session_v1"; // solo guarda la sesión de ESTE dispositivo
 var TOTAL_SEMANAS = 9;
 var NOTA_MINIMA_APROBATORIA = 13;      // NOTA ESCUELA mínima
-var NOTA_MINIMA_TRABAJO_EXAMEN = 13;   // mínimo en Trabajo Final y Examen Final
+var NOTA_MINIMA_TRABAJO_EXAMEN = 12;   // mínimo en Trabajo Final y Examen Final
 var MIN_CLASES_APROBAR = 6;            // clases a las que hay que asistir como mínimo
 var PUNTOS_POR_SEMANA = 2.222;         // valor de cada semana en asistencia/devocional/versículo/intercesión
 var QR_PREFIX = "AGUAVIVA-EDL:";
