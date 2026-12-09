@@ -869,6 +869,9 @@ function renderPromedioFinalHtml(cursoId, todosInscritos, curso){
     '</tr>';
   }).join("");
 
+  var conteoEstado = {"":datos.length, aprobado:0, desaprobado:0, falta:0};
+  datos.forEach(function(d){ conteoEstado[claveEstado(d)]++; });
+  function nn(n){ return (n<10?"0":"")+n; }
   var botonesIE = '<div class="btn-row" style="margin-bottom:14px;align-items:center">' +
       '<button class="btn secondary" data-action="importar-notas"'+(curso.bloqueado?' disabled':'')+'>\u2B06 Importar</button>' +
       '<button class="btn secondary" data-action="exportar-asistencia">\u2B07 Exportar</button>' +
@@ -876,7 +879,7 @@ function renderPromedioFinalHtml(cursoId, todosInscritos, curso){
       '<div style="display:flex;flex-direction:row;align-items:center;gap:8px;margin-left:6px"><label for="filtro-estado-final" style="margin:0;font-weight:700;font-size:.78rem;text-transform:uppercase;color:var(--lav-deep,#4a3a8a)">Estado</label>' +
         '<select id="filtro-estado-final" style="width:auto;min-width:160px;padding:9px 12px;border:1.5px solid var(--line,#d9d2f0);border-radius:12px;background:#f4f1fd;font:inherit;color:inherit">' +
           [["","Todos"],["aprobado","Aprobado"],["desaprobado","Desaprobado"],["falta","Falta calificar"]].map(function(o){
-            return '<option value="'+o[0]+'" '+(o[0]===filtroEstado?"selected":"")+'>'+o[1]+'</option>';
+            return '<option value="'+o[0]+'" '+(o[0]===filtroEstado?"selected":"")+'>'+o[1]+' ('+nn(conteoEstado[o[0]])+')</option>';
           }).join("") +
         '</select></div>' +
     '</div>';
