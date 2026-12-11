@@ -1485,6 +1485,33 @@ function renderAdminDashboard(host){
   var gProm = gBase ? gSuma / gBase * 100 : 0;
   var trimNombre = findTrimestre(adminViewState.dashTrimestre);
 
+  // ---- Aprobados por curso (gráfico + tabla), ordenados de mayor a menor % de aprobados ----
+  var apro = cursos.map(function(c){
+    var ins = inscritosDeCurso(c.id);
+    var n = ins.filter(function(a){ return calcularNotaFinal(a.dni, c.id).aprobado; }).length;
+    return {curso:c, alumnos:ins.length, aprobados:n, pct: ins.length ? n/ins.length*100 : 0};
+  }).sort(function(x,y){
+    return (y.pct - x.pct) || (y.aprobados - x.aprobados) || x.curso.nombre.localeCompare(y.curso.nombre, "es", {sensitivity:"base"});
+  });
+  var aAlumnos = 0, aAprob = 0;
+  apro.forEach(function(f){ aAlumnos += f.alumnos; aAprob += f.aprobados; });
+  var aPct = aAlumnos ? aAprob/aAlumnos*100 : 0;
+  var barrasApro = apro.map(function(f){
+    return '<div class="bar-row"><div class="bar-label" title="'+escapeHtml(f.curso.nombre)+'">'+escapeHtml(f.curso.nombre)+'</div>' +
+      '<div class="bar-track"><div class="bar-fill" style="width:'+Math.min(100, f.pct)+'%"></div></div>' +
+      '<div class="bar-val">'+fmtPct(f.pct)+'</div></div>';
+  }).join("");
+  var filasApro = apro.map(function(f){
+    var maes = nombresCortos(maestrosDeCurso(f.curso)), mons = nombresCortos(soloMonitoresDeCurso(f.curso));
+    return '<tr><td><strong>'+escapeHtml(f.curso.nombre)+'</strong></td>' +
+      '<td class="dash-equipo">'+(escapeHtml(maes)||'<span class="dash-pct">&ndash;</span>')+'</td>' +
+      '<td class="dash-equipo">'+(escapeHtml(mons)||'<span class="dash-pct">&ndash;</span>')+'</td>' +
+      '<td class="dash-num">'+f.alumnos+'</td><td class="dash-num">'+f.aprobados+'</td>' +
+      '<td class="dash-num"><strong>'+fmtPct(f.pct)+'</strong></td></tr>';
+  }).join("");
+  var filaTotalApro = '<tr class="dash-total"><td><strong>Total</strong></td><td></td><td></td><td class="dash-num"><strong>'+aAlumnos+'</strong></td>' +
+    '<td class="dash-num"><strong>'+aAprob+'</strong></td><td class="dash-num"><strong>'+fmtPct(aPct)+'</strong></td></tr>';
+
   var barras = asis.map(function(f){
     return '<div class="bar-row"><div class="bar-label" title="'+escapeHtml(f.curso.nombre)+'">'+escapeHtml(f.curso.nombre)+'</div>' +
       '<div class="bar-track"><div class="bar-fill" style="width:'+Math.min(100, f.promedio)+'%"></div></div>' +
@@ -1512,6 +1539,17 @@ function renderAdminDashboard(host){
       '<p class="hint-text" style="margin:6px 0 0">Trimestre: <strong>'+escapeHtml(trimNombre ? trimNombre.nombre : "—")+'</strong>. Para cambiar de trimestre o semana use los filtros más abajo.</p>' +
     '</div>' +
     (filas.length ?
+      '<div class="card">' +
+        '<h3 style="margin-top:0">Promedio de Aprobados por Curso (%) <span class="badge-muted">General: '+fmtPct(aPct)+'</span></h3>' +
+        '<div class="bar-chart">'+barrasApro+
+          '<div class="bar-row bar-axis"><div></div><div class="bar-ticks"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div><div></div></div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="card">' +
+        '<h3 style="margin-top:0">Cursos Aprobados Presenciales</h3>' +
+        '<div class="table-wrap"><table class="dash-rank dash-asis"><thead><tr><th>Curso</th><th>Maestros</th><th>Monitores</th><th>Alumnos</th><th>Aprobados</th><th>% Aprobados</th></tr></thead><tbody>'+filasApro+filaTotalApro+'</tbody></table></div>' +
+        '<p class="hint-text" style="margin:10px 0 0"><b>Alumnos</b>: inscritos del curso. <b>Aprobados</b>: alumnos con estado Aprobado en Promedio Final. <b>% Aprobados</b> = Aprobados ÷ Alumnos.</p>' +
+      '</div>' +
       '<div class="card">' +
         '<h3 style="margin-top:0">Promedio de asistencia por curso (%) <span class="badge-muted">General: '+fmtPct(gProm)+'</span></h3>' +
         '<div class="bar-chart">'+barras+
